@@ -532,8 +532,125 @@ def resolve_agy_binary(agy_binary: str | None = None) -> str:
     )
 
 
+SETTINGS_RELATIVE_PATH = Path("antigravity-cli") / "settings.json"
+
+
+def _settings_json_path(profile_dir: Path) -> Path:
+    return profile_dir / SETTINGS_RELATIVE_PATH
+
+
+def _extract_gemini_api_key(profile_dir: Path) -> tuple[str | None, str | None]:
+    """Return (api_key, placement) from antigravity-cli/settings.json, or (None, None)."""
+    settings_path = _settings_json_path(profile_dir)
+    if not settings_path.is_file():
+        return None, None
+    data = _read_json_if_exists(settings_path)
+    if not isinstance(data, dict):
+        return None, None
+    env_block = data.get("env")
+    if isinstance(env_block, dict):
+        val = env_block.get("GEMINI_API_KEY")
+        if isinstance(val, str) and val.strip():
+            return val.strip(), "env"
+    val = data.get("GEMINI_API_KEY")
+    if isinstance(val, str) and val.strip():
+        return val.strip(), "top"
+    return None, None
+
+
+def _profile_auth_mode(profile_dir: Path) -> str | None:
+    if (profile_dir / MANAGED_PROFILE_FILES[0]).is_file():
+        return "oauth"
+    api_key, _ = _extract_gemini_api_key(profile_dir)
+    if api_key:
+        return "api_key"
+    return None
+
+
+def _write_settings_json(settings_path: Path, data: dict) -> None:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=settings_path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        os.replace(temporary, settings_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _strip_gemini_api_key_from_settings(settings_path: Path) -> None:
+    if not settings_path.is_file():
+        return
+    data = _read_json_if_exists(settings_path)
+    if not isinstance(data, dict):
+        return
+    changed = False
+    if "GEMINI_API_KEY" in data:
+        data = dict(data)
+        data.pop("GEMINI_API_KEY", None)
+        changed = True
+    env_block = data.get("env")
+    if isinstance(env_block, dict) and "GEMINI_API_KEY" in env_block:
+        data = dict(data)
+        new_env = dict(env_block)
+        new_env.pop("GEMINI_API_KEY", None)
+        if new_env:
+            data["env"] = new_env
+        else:
+            data.pop("env", None)
+        changed = True
+    if changed:
+        _write_settings_json(settings_path, data)
+
+
+def _apply_gemini_api_key_to_settings(
+    settings_path: Path,
+    api_key: str,
+    placement: str | None,
+    source_settings: Path,
+) -> None:
+    existing = _read_json_if_exists(settings_path) if settings_path.is_file() else None
+    if isinstance(existing, dict):
+        data = dict(existing)
+    else:
+        src_data = _read_json_if_exists(source_settings)
+        data = dict(src_data) if isinstance(src_data, dict) else {}
+
+    if placement == "top":
+        env_block = data.get("env")
+        if isinstance(env_block, dict) and "GEMINI_API_KEY" in env_block:
+            new_env = dict(env_block)
+            new_env.pop("GEMINI_API_KEY", None)
+            if new_env:
+                data["env"] = new_env
+            else:
+                data.pop("env", None)
+        data["GEMINI_API_KEY"] = api_key
+    else:
+        data.pop("GEMINI_API_KEY", None)
+        env_block = dict(data.get("env")) if isinstance(data.get("env"), dict) else {}
+        env_block["GEMINI_API_KEY"] = api_key
+        data["env"] = env_block
+    _write_settings_json(settings_path, data)
+
+
 def _copy_managed_profile_files(source: Path, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
+    mode = _profile_auth_mode(source)
+    if mode == "api_key":
+        _remove_managed_profile_files(target)
+        api_key, placement = _extract_gemini_api_key(source)
+        if api_key:
+            _apply_gemini_api_key_to_settings(
+                _settings_json_path(target),
+                api_key,
+                placement,
+                _settings_json_path(source),
+            )
+        return
+
     for name in MANAGED_PROFILE_FILES:
         src = source / name
         dst = target / name
@@ -542,6 +659,8 @@ def _copy_managed_profile_files(source: Path, target: Path) -> None:
             shutil.copy2(src, dst)
         else:
             dst.unlink(missing_ok=True)
+    if mode == "oauth":
+        _strip_gemini_api_key_from_settings(_settings_json_path(target))
 
 
 def _remove_managed_profile_files(target: Path) -> None:
@@ -1687,6 +1806,47 @@ def refresh_account_usage(
                 if live_token.is_file():
                     initial_live_token = live_token.read_bytes()
                     _copy_managed_profile_files(_resolve_profile_source(live_home), source_home / ".gemini")
+    if _profile_auth_mode(_resolve_profile_source(source_home)) == "api_key":
+        refreshed_at = utc_now()
+        refreshed_identity = detect_profile_identity(source_home)
+        if not refreshed_identity.get("account_name"):
+            refreshed_identity = {
+                "account_name": account_name,
+                "auth_type": "api_key",
+                "source": "settings.json:GEMINI_API_KEY",
+            }
+        with manager_lock(paths):
+            state = sync_state_from_disk(paths, load_state(paths))
+            meta = state["accounts"].get(account_name)
+            if meta is None:
+                raise ValueError(f"Account not found: {account_name}")
+            policy_seconds = int(meta.get("refresh_policy_seconds", DEFAULT_REFRESH_POLICY_SECONDS) or DEFAULT_REFRESH_POLICY_SECONDS)
+            meta["health_status"] = "healthy"
+            meta["last_live_check_at"] = _normalize_timestamp(refreshed_at)
+            meta["last_live_check_error"] = None
+            meta["refresh_fail_count"] = 0
+            meta["next_live_check_at"] = _normalize_timestamp(refreshed_at + timedelta(seconds=policy_seconds))
+            meta["identity"] = refreshed_identity
+            _sync_legacy_usage_fields(meta)
+            save_state(paths, state)
+        ensure_active_account(paths)
+        return UsageRefreshResult(
+            account=account_name,
+            source_home=str(source_home),
+            project_id=None,
+            plan_type="api_key",
+            prompt_credits_available=None,
+            prompt_credits_monthly=None,
+            short_usage_status="unknown",
+            short_usage_value=None,
+            short_reset_at=None,
+            weekly_usage_status="unknown",
+            weekly_usage_value=None,
+            weekly_reset_at=None,
+            usage_families=_default_usage_families(),
+            bucket_count=0,
+        )
+
     try:
         needs_warmup = False
         try:
@@ -2035,6 +2195,15 @@ def detect_profile_identity(source_dir: Path) -> dict:
     if identity:
         return identity
 
+    api_key, _ = _extract_gemini_api_key(profile_source)
+    if api_key:
+        suffix = api_key[-4:] if len(api_key) >= 4 else api_key
+        return {
+            "account_name": f"api-key:...{suffix}",
+            "auth_type": "api_key",
+            "source": "settings.json:GEMINI_API_KEY",
+        }
+
     return {
         "account_name": None,
         "source": "unavailable",
@@ -2170,10 +2339,13 @@ def resolve_login_profile_identity(
 
 
 def profile_has_login_artifacts(profile_dir: Path) -> bool:
-    return any(
+    if any(
         all((profile_dir / name).is_file() for name in artifact_set)
         for artifact_set in LOGIN_ARTIFACT_SETS
-    )
+    ):
+        return True
+    api_key, _ = _extract_gemini_api_key(profile_dir)
+    return bool(api_key)
 
 
 def _derive_health_status(paths: ManagerPaths, name: str, meta: dict) -> str:
@@ -2186,15 +2358,16 @@ def _derive_health_status(paths: ManagerPaths, name: str, meta: dict) -> str:
     profile_source = _resolve_profile_source(account_path)
     if not profile_has_login_artifacts(profile_source):
         return "auth_missing"
-    try:
-        source_home = _resolve_home_source(account_path)
-        _extract_access_token(source_home)
-        if _token_expiry_due(source_home):
-            if not _has_refresh_token(source_home):
-                return "auth_expired"
-            return "stale"
-    except ValueError:
-        pass
+    if _profile_auth_mode(profile_source) != "api_key":
+        try:
+            source_home = _resolve_home_source(account_path)
+            _extract_access_token(source_home)
+            if _token_expiry_due(source_home):
+                if not _has_refresh_token(source_home):
+                    return "auth_expired"
+                return "stale"
+        except ValueError:
+            pass
     if meta.get("last_live_check_error"):
         return "refresh_failed"
     next_live_check_at = parse_timestamp(meta.get("next_live_check_at"))
@@ -2216,7 +2389,7 @@ def verify_account(paths: ManagerPaths, name: str, meta: dict) -> dict:
     has_refresh_token = False
     access_token_expired = False
 
-    if has_artifacts:
+    if has_artifacts and _profile_auth_mode(profile_source) != "api_key":
         try:
             _extract_access_token(source_home)
             has_access_token = True
@@ -2474,13 +2647,18 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
         )
 
     source_token = source_profile / MANAGED_PROFILE_FILES[0]
+    auth_mode = _profile_auth_mode(source_profile)
     live_token = live_dir / MANAGED_PROFILE_FILES[0] if live_dir is not None else None
     runtime_token = paths.runtime_dir / ".gemini" / MANAGED_PROFILE_FILES[0]
+    live_settings = _settings_json_path(live_dir) if live_dir is not None else None
+    runtime_settings = _settings_json_path(paths.runtime_dir / ".gemini")
     live_snapshot = _snapshot_file(live_token) if live_token is not None else None
     runtime_snapshot = _snapshot_file(runtime_token)
+    live_settings_snapshot = _snapshot_file(live_settings) if live_settings is not None else None
+    runtime_settings_snapshot = _snapshot_file(runtime_settings)
     secret_snapshot = None
 
-    if backend == "secret-service" and live_dir is not None:
+    if backend == "secret-service" and live_dir is not None and auth_mode == "oauth":
         from agy_cli_manager.credential_store import (
             read_linux_live_credential,
             validate_antigravity_credential,
@@ -2510,6 +2688,9 @@ def _activate_account_locked(paths: ManagerPaths, state: dict, name: str) -> dic
         if live_token is not None and live_snapshot is not None:
             _restore_file(live_token, live_snapshot)
         _restore_file(runtime_token, runtime_snapshot)
+        if live_settings is not None and live_settings_snapshot is not None:
+            _restore_file(live_settings, live_settings_snapshot)
+        _restore_file(runtime_settings, runtime_settings_snapshot)
         raise
 
     state["active"] = name

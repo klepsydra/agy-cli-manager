@@ -432,3 +432,51 @@ class ManagerRegressionTests(unittest.TestCase):
 
         self.assertNotIn("initial", m.load_state(self.paths)["accounts"])
         self.assertFalse(m.account_dir(self.paths, "initial").exists())
+
+    def test_gemini_api_key_and_oauth_accounts_switch_and_refresh_cleanly(self) -> None:
+        live = self.base / "live-home" / ".gemini"
+        live_settings = live / "antigravity-cli" / "settings.json"
+        live_settings.parent.mkdir(parents=True)
+        live_settings.write_text(
+            json.dumps({"model": "Gemini 4", "trustedWorkspaces": ["/tmp"]}),
+            encoding="utf-8",
+        )
+        m.set_live_dir(self.paths, live)
+
+        oauth_src = self.base / "oauth-src"
+        self.token(oauth_src).parent.mkdir(parents=True)
+        self.token(oauth_src).write_text(json_token("oauth-1"), encoding="utf-8")
+        m.add_account(self.paths, "oauth-acct@example.com", oauth_src)
+
+        apikey_src = self.base / "apikey-src"
+        apikey_settings = apikey_src / ".gemini" / "antigravity-cli" / "settings.json"
+        apikey_settings.parent.mkdir(parents=True)
+        apikey_settings.write_text(
+            json.dumps({"env": {"GEMINI_API_KEY": "AIza-test-key-1234"}}),
+            encoding="utf-8",
+        )
+        m.add_account(self.paths, "apikey-acct", apikey_src)
+
+        # Verify & refresh API key account without OAuth token
+        verified = m.verify_account(self.paths, "apikey-acct", m.load_state(self.paths)["accounts"]["apikey-acct"])
+        self.assertEqual(verified["problem_status"], "ok")
+        self.assertTrue(verified["has_login_artifacts"])
+        res = m.refresh_account_usage(self.paths, "apikey-acct")
+        self.assertEqual(res.plan_type, "api_key")
+
+        # Switch OAuth -> API key: token removed, GEMINI_API_KEY injected, live settings preserved
+        m.switch_account(self.paths, "apikey-acct")
+        self.assertFalse((live / "antigravity-cli" / "antigravity-oauth-token").exists())
+        live_data = json.loads(live_settings.read_text(encoding="utf-8"))
+        self.assertEqual(live_data["model"], "Gemini 4")
+        self.assertEqual(live_data["trustedWorkspaces"], ["/tmp"])
+        self.assertEqual(live_data["env"]["GEMINI_API_KEY"], "AIza-test-key-1234")
+
+        # Switch API key -> OAuth: GEMINI_API_KEY stripped, OAuth token restored, live settings preserved
+        m.switch_account(self.paths, "oauth-acct@example.com")
+        self.assertTrue((live / "antigravity-cli" / "antigravity-oauth-token").is_file())
+        live_data_after = json.loads(live_settings.read_text(encoding="utf-8"))
+        self.assertEqual(live_data_after["model"], "Gemini 4")
+        self.assertEqual(live_data_after["trustedWorkspaces"], ["/tmp"])
+        self.assertNotIn("env", live_data_after)
+        self.assertNotIn("GEMINI_API_KEY", live_data_after)
