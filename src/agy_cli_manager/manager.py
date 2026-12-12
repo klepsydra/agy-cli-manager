@@ -2740,9 +2740,14 @@ def get_status_snapshot(paths: ManagerPaths) -> dict:
     snapshot_accounts = {}
     for name, meta in sorted(state["accounts"].items()):
         derived_health_status = _derive_health_status(paths, name, meta)
+        profile_source = _resolve_profile_source(account_dir(paths, name))
+        auth_mode = _profile_auth_mode(profile_source)
+        api_key, _ = _extract_gemini_api_key(profile_source) if auth_mode == "api_key" else (None, None)
         snapshot_accounts[name] = {
             "enabled": bool(meta.get("enabled", True)),
             "status": meta.get("status", "standby"),
+            "auth_mode": auth_mode,
+            "api_key_masked": _mask_api_key(api_key),
             "last_error": meta.get("last_error"),
             "cooldown_until": meta.get("cooldown_until"),
             "fail_count": int(meta.get("fail_count", 0) or 0),
@@ -2834,6 +2839,154 @@ def capture_active_credential(paths: ManagerPaths) -> str:
         _capture_linux_live_credential(target_profile, state)
         _copy_account_profile(account_dir(paths, active), paths.runtime_dir)
         return active
+
+
+def _mask_api_key(api_key: str | None) -> str | None:
+    """Return a masked representation of a Gemini API key for safe display."""
+    if not api_key:
+        return None
+    if len(api_key) > 8:
+        return f"{api_key[:4]}...{api_key[-4:]}"
+    return f"...{api_key[-4:]}"
+
+
+def _build_account_api_key_payload(
+    paths: ManagerPaths,
+    name: str,
+    meta: dict,
+    active_name: str | None,
+    *,
+    include_secret: bool = True,
+) -> dict:
+    profile_source = _resolve_profile_source(account_dir(paths, name))
+    auth_mode = _profile_auth_mode(profile_source)
+    api_key, placement = _extract_gemini_api_key(profile_source) if auth_mode == "api_key" else (None, None)
+    payload = {
+        "account": name,
+        "active": name == active_name,
+        "status": meta.get("status", "standby"),
+        "enabled": bool(meta.get("enabled", True)),
+        "auth_mode": auth_mode,
+        "has_api_key": bool(api_key),
+        "masked_api_key": _mask_api_key(api_key),
+        "placement": placement,
+        "identity": meta.get("identity") if isinstance(meta.get("identity"), dict) else None,
+    }
+    if include_secret:
+        payload["api_key"] = api_key
+    return payload
+
+
+def get_account_api_key(paths: ManagerPaths, name: str | None = None) -> tuple[str, dict]:
+    """Return (resolved_name, api_key_info) for the active or named account."""
+    state = sync_state_from_disk(paths, load_state(paths))
+    resolved_name = name or state.get("active")
+    if not resolved_name:
+        raise ValueError("No active account.")
+    meta = state["accounts"].get(resolved_name)
+    if meta is None:
+        raise ValueError(f"Unknown account: {resolved_name}")
+    return resolved_name, _build_account_api_key_payload(
+        paths,
+        resolved_name,
+        meta,
+        state.get("active"),
+        include_secret=True,
+    )
+
+
+def list_account_api_keys(paths: ManagerPaths) -> dict:
+    """List auth mode and masked Gemini API key metadata for all saved accounts."""
+    state = sync_state_from_disk(paths, load_state(paths))
+    active_name = state.get("active")
+    accounts = {}
+    for name, meta in sorted(state["accounts"].items()):
+        accounts[name] = _build_account_api_key_payload(
+            paths,
+            name,
+            meta,
+            active_name,
+            include_secret=False,
+        )
+    return {
+        "active": active_name,
+        "accounts": accounts,
+    }
+
+
+def set_account_api_key(
+    paths: ManagerPaths,
+    name: str,
+    api_key: str,
+    *,
+    placement: str | None = None,
+    create: bool = True,
+) -> dict:
+    """Create or update a Gemini API key account without clobbering OAuth accounts."""
+    cleaned_name = normalize_account_storage_name(name)
+    cleaned_key = str(api_key or "").strip()
+    if not cleaned_key:
+        raise ValueError("Gemini API key cannot be empty.")
+    if placement is not None and placement not in {"env", "top"}:
+        raise ValueError("placement must be 'env' or 'top'.")
+
+    with manager_lock(paths):
+        state = sync_state_from_disk(paths, load_state(paths))
+        target = account_dir(paths, cleaned_name)
+        existed = target.exists()
+        if existed:
+            profile_source = _resolve_profile_source(target)
+            auth_mode = _profile_auth_mode(profile_source)
+            if auth_mode == "oauth":
+                raise ValueError(
+                    f"Account '{cleaned_name}' uses OAuth. Use a separate account name "
+                    f"(for example '{cleaned_name}-api-key') to keep OAuth and Gemini API key accounts side by side."
+                )
+            _, existing_placement = _extract_gemini_api_key(profile_source)
+            target_placement = placement or existing_placement or "env"
+            settings_path = _settings_json_path(profile_source)
+            _apply_gemini_api_key_to_settings(settings_path, cleaned_key, target_placement, settings_path)
+        else:
+            if not create:
+                raise ValueError(f"Unknown account: {cleaned_name}")
+            target.mkdir(parents=True, exist_ok=True)
+            profile_dir = target / ".gemini"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            target_placement = placement or "env"
+            settings_path = _settings_json_path(profile_dir)
+            _apply_gemini_api_key_to_settings(settings_path, cleaned_key, target_placement, settings_path)
+            state = sync_state_from_disk(paths, state)
+
+        meta = state["accounts"][cleaned_name]
+        previous_identity = meta.get("identity") if isinstance(meta.get("identity"), dict) else {}
+        identity = detect_profile_identity(target)
+        if previous_identity.get("email") and not identity.get("email"):
+            identity["email"] = previous_identity["email"]
+        if previous_identity.get("display_name") and not identity.get("display_name"):
+            identity["display_name"] = previous_identity["display_name"]
+        meta["identity"] = identity
+        meta["last_error"] = None
+        meta["cooldown_until"] = None
+        meta["fail_count"] = 0
+        meta["refresh_fail_count"] = 0
+        meta["last_live_check_error"] = None
+
+        activated = False
+        if state.get("active") == cleaned_name or not state.get("active"):
+            state = _activate_account_locked(paths, state, cleaned_name)
+            activated = True
+        save_state(paths, state)
+        payload = _build_account_api_key_payload(
+            paths,
+            cleaned_name,
+            state["accounts"][cleaned_name],
+            state.get("active"),
+            include_secret=False,
+        )
+        payload["created"] = not existed
+        payload["updated"] = existed
+        payload["activated"] = activated
+        return payload
 
 
 def get_account_proxy(paths: ManagerPaths, name: str | None = None) -> tuple[str, dict]:
@@ -3456,6 +3609,13 @@ def format_status(paths: ManagerPaths) -> str:
     for name, meta in sorted(state["accounts"].items()):
         flag = "enabled" if meta.get("enabled", True) else "disabled"
         extra = []
+        profile_source = _resolve_profile_source(account_dir(paths, name))
+        auth_mode = _profile_auth_mode(profile_source)
+        if auth_mode == "api_key":
+            api_key, _ = _extract_gemini_api_key(profile_source)
+            extra.append(f"auth=api_key ({_mask_api_key(api_key) or '-'})")
+        elif auth_mode == "oauth":
+            extra.append("auth=oauth")
         identity = meta.get("identity")
         if isinstance(identity, dict) and identity.get("account_name"):
             extra.append(f"account_name={identity['account_name']}")

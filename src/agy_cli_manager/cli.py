@@ -21,6 +21,7 @@ from agy_cli_manager.manager import (
     ensure_active_account,
     ensure_layout,
     format_status,
+    get_account_api_key,
     get_account_identity,
     get_account_proxy,
     get_credential_status,
@@ -28,6 +29,7 @@ from agy_cli_manager.manager import (
     pick_due_refresh_account,
     get_status_snapshot,
     import_current,
+    list_account_api_keys,
     list_account_proxies,
     list_models,
     login_account,
@@ -41,6 +43,7 @@ from agy_cli_manager.manager import (
     rotate_after_failure,
     clear_account_proxy,
     set_live_dir,
+    set_account_api_key,
     set_account_proxy,
     set_enabled,
     set_credential_backend,
@@ -104,6 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
     proxy_clear = sub.add_parser("proxy-clear", help="Clear proxy metadata for an account")
     proxy_clear.add_argument("name")
     proxy_clear.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    api_key_list = sub.add_parser("api-key-list", help="List auth mode and masked Gemini API keys for accounts")
+    api_key_list.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    api_key_show = sub.add_parser("api-key-show", help="Show the Gemini API key for the active or named account")
+    api_key_show.add_argument("name", nargs="?")
+    api_key_show.add_argument("--mask", action="store_true", help="Mask the Gemini API key in output")
+    api_key_show.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    api_key_set = sub.add_parser("api-key-set", help="Create or update a Gemini API key account")
+    api_key_set.add_argument("name")
+    api_key_set.add_argument("api_key", nargs="?")
+    api_key_set.add_argument("--placement", choices=("env", "top"), help="Where to store GEMINI_API_KEY in settings.json")
+    api_key_set.add_argument("--update-only", action="store_true", help="Fail if the account does not already exist")
+    api_key_set.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     sub.add_parser("apply-active", help="Re-apply the current active account to runtime and live_dir")
     credential_status = sub.add_parser("credential-status", help="Show the configured and effective credential backend")
     credential_status.add_argument("--json", action="store_true", help="Print machine-readable JSON")
@@ -334,6 +349,8 @@ def run_menu(paths, parser: argparse.ArgumentParser) -> int:
         print("15. Show account proxy")
         print("16. Set account proxy")
         print("17. Clear account proxy")
+        print("18. Show account Gemini API key")
+        print("19. Set/update account Gemini API key")
         print("0. Exit")
 
         choice = input("Select: ").strip()
@@ -440,6 +457,24 @@ def run_menu(paths, parser: argparse.ArgumentParser) -> int:
                 name = prompt_nonempty("Account name")
                 clear_account_proxy(paths, name)
                 print(f"proxy-cleared: {name}")
+            elif choice == "18":
+                name_raw = input("Account name (leave empty for active): ").strip()
+                resolved_name, info = get_account_api_key(paths, name_raw or None)
+                print(f"account: {resolved_name}")
+                print(f"auth_mode: {info.get('auth_mode') or '-'}")
+                if info.get("has_api_key"):
+                    print(f"api_key: {info.get('api_key')}")
+                    print(f"masked_api_key: {info.get('masked_api_key') or '-'}")
+                    print(f"placement: {info.get('placement') or '-'}")
+                else:
+                    print("api_key: - (account does not use a Gemini API key)")
+            elif choice == "19":
+                name = prompt_nonempty("Account name")
+                api_key = prompt_nonempty("Gemini API key")
+                placement_raw = input("Placement [env/top, Enter for default]: ").strip().lower()
+                placement = placement_raw if placement_raw in {"env", "top"} else None
+                payload = set_account_api_key(paths, name, api_key, placement=placement)
+                print(json.dumps(payload, indent=2, sort_keys=True))
             elif choice == "0":
                 return 0
             else:
@@ -842,6 +877,7 @@ def _draw_action_bar(stdscr, y: int) -> int:
     actions = [
         ("N", "Login"),
         ("I", "Import"),
+        ("K", "API Key"),
         ("P", "Proxies"),
         ("Enter/A", "Activate"),
         ("R", "Rotate"),
@@ -1363,6 +1399,40 @@ def _dashboard_import(paths) -> str:
     return f"imported-current: {name}"
 
 
+def _dashboard_api_key(paths, selected_name: str | None) -> str:
+    print("\n[agy-cli-manager] Gemini API Key\n")
+    if selected_name:
+        resolved_name, info = get_account_api_key(paths, selected_name)
+        print(f"Account: {resolved_name}")
+        print(f"Auth mode: {info.get('auth_mode') or '-'}")
+        if info.get("has_api_key"):
+            print(f"Current Gemini API key: {info.get('api_key')}")
+            print(f"Placement: {info.get('placement') or 'env'}")
+            new_key = input("\nNew Gemini API key (leave empty to keep current): ").strip()
+            if not new_key:
+                return f"Kept Gemini API key for {resolved_name} ({info.get('masked_api_key')})."
+            result = set_account_api_key(paths, resolved_name, new_key)
+            return f"Updated Gemini API key for {resolved_name} ({result.get('masked_api_key')})."
+        if info.get("auth_mode") == "oauth":
+            print("This account uses OAuth. OAuth accounts are preserved separately from Gemini API key accounts.")
+            new_name = input(f"New API key account name [{resolved_name}-api-key, Enter to cancel]: ").strip()
+            if not new_name:
+                return f"Cancelled; kept OAuth account {resolved_name}."
+            new_key = prompt_nonempty("Gemini API key")
+            result = set_account_api_key(paths, new_name, new_key)
+            return f"Created Gemini API key account {result['account']} ({result.get('masked_api_key')})."
+        new_key = input("Gemini API key (leave empty to cancel): ").strip()
+        if not new_key:
+            return "Cancelled."
+        result = set_account_api_key(paths, resolved_name, new_key)
+        return f"Updated Gemini API key for {resolved_name} ({result.get('masked_api_key')})."
+
+    name = prompt_nonempty("Account name")
+    new_key = prompt_nonempty("Gemini API key")
+    result = set_account_api_key(paths, name, new_key)
+    return f"Saved Gemini API key for {result['account']} ({result.get('masked_api_key')})."
+
+
 def _proxy_dashboard(stdscr, paths) -> int:
     _init_dashboard_colors()
     curses.curs_set(0)
@@ -1583,6 +1653,7 @@ def _dashboard(stdscr, paths) -> int:
                     ("Health", _format_live_state(selected_meta, now_dt), _detail_value_attr(selected_meta, "Health", now_dt)),
                     ("Usage", _format_usage(selected_meta), _usage_attr(selected_meta)),
                     ("Issues", problem_summary.removeprefix("Issues: "), _problem_summary_attr(problem_counts)),
+                    ("Auth", f"{selected_meta.get('auth_mode') or '-'} ({selected_meta.get('api_key_masked')})" if selected_meta.get("api_key_masked") else (selected_meta.get("auth_mode") or "-"), _detail_value_attr(selected_meta, "Identity", now_dt)),
                     ("Identity", _format_identity(selected_meta), _detail_value_attr(selected_meta, "Identity", now_dt)),
                     ("Mode", f"{selected_meta.get('status', 'standby')} | {'enabled' if selected_meta.get('enabled', True) else 'disabled'}", _detail_value_attr(selected_meta, "State", now_dt)),
                     ("Failures", str(int(selected_meta.get('fail_count', 0) or 0)), _detail_value_attr(selected_meta, "Failures", now_dt)),
@@ -1730,6 +1801,15 @@ def _dashboard(stdscr, paths) -> int:
             snapshot = _refresh_dashboard_snapshot(paths)
             last_refresh = time.time()
             continue
+        if key in (ord("k"), ord("K")):
+            target_name = accounts[selected_idx][0] if accounts else None
+            try:
+                message = _run_dashboard_terminal_action(stdscr, lambda: _dashboard_api_key(paths, target_name))
+            except (ValueError, KeyboardInterrupt) as exc:
+                message = "Cancelled." if isinstance(exc, KeyboardInterrupt) else f"Error: {exc}"
+            snapshot = _refresh_dashboard_snapshot(paths)
+            last_refresh = time.time()
+            continue
         if key in (ord("p"), ord("P")):
             return _proxy_dashboard(stdscr, paths)
         if key in (ord("y"), ord("Y")):
@@ -1807,6 +1887,8 @@ def print_account_list(paths, as_json: bool) -> None:
                 "name": name,
                 "status": meta.get("status"),
                 "enabled": bool(meta.get("enabled", True)),
+                "auth_mode": meta.get("auth_mode"),
+                "api_key_masked": meta.get("api_key_masked"),
                 "identity": meta.get("identity"),
                 "last_error": meta.get("last_error"),
                 "cooldown_until": meta.get("cooldown_until"),
@@ -1825,7 +1907,12 @@ def print_account_list(paths, as_json: bool) -> None:
         marker = "*" if entry["name"] == snapshot.get("active") else "-"
         status = entry["status"] or "standby"
         enabled = "enabled" if entry["enabled"] else "disabled"
-        print(f"{marker} {entry['name']} [{status}, {enabled}] proxy={_format_proxy_brief(entry.get('proxy'))}")
+        auth_part = (
+            f"api_key={entry['api_key_masked']}"
+            if entry.get("auth_mode") == "api_key" and entry.get("api_key_masked")
+            else (entry.get("auth_mode") or "unknown")
+        )
+        print(f"{marker} {entry['name']} [{status}, {enabled}, {auth_part}] proxy={_format_proxy_brief(entry.get('proxy'))}")
 
 
 def print_current_account(paths, as_json: bool) -> None:
@@ -2090,6 +2177,63 @@ def main() -> int:
             else:
                 print(f"proxy-cleared: {args.name}")
             return 0
+        if args.command == "api-key-list":
+            payload = list_account_api_keys(paths)
+            if args.json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                accounts = payload.get("accounts") or {}
+                if not accounts:
+                    print("no-accounts")
+                for acct_name, info in accounts.items():
+                    marker = "*" if info.get("active") else "-"
+                    auth_mode = info.get("auth_mode") or "-"
+                    key_info = info.get("masked_api_key") or "-"
+                    placement = info.get("placement") or "-"
+                    print(f"{marker} {acct_name} auth={auth_mode} key={key_info} placement={placement}")
+            return 0
+        if args.command == "api-key-show":
+            resolved_name, info = get_account_api_key(paths, args.name)
+            if args.mask:
+                info = dict(info)
+                info.pop("api_key", None)
+            if args.json:
+                print(json.dumps(info, indent=2, sort_keys=True))
+            else:
+                print(f"account: {resolved_name}")
+                print(f"auth_mode: {info.get('auth_mode') or '-'}")
+                if info.get("has_api_key"):
+                    shown_key = info.get("masked_api_key") if args.mask else info.get("api_key")
+                    print(f"api_key: {shown_key or '-'}")
+                    print(f"masked_api_key: {info.get('masked_api_key') or '-'}")
+                    print(f"placement: {info.get('placement') or '-'}")
+                else:
+                    print("api_key: -")
+            return 0
+        if args.command == "api-key-set":
+            api_key_value = args.api_key
+            if not api_key_value:
+                if not sys.stdin.isatty():
+                    raise ValueError("Gemini API key argument is required in non-interactive mode.")
+                api_key_value = prompt_nonempty("Gemini API key")
+            payload = set_account_api_key(
+                paths,
+                args.name,
+                api_key_value,
+                placement=args.placement,
+                create=not args.update_only,
+            )
+            if args.json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                action = "created" if payload.get("created") else "updated"
+                active_note = " (active applied)" if payload.get("activated") else ""
+                print(
+                    f"api-key-{action}: {payload['account']} "
+                    f"key={payload.get('masked_api_key') or '-'} "
+                    f"placement={payload.get('placement') or '-'}{active_note}"
+                )
+            return 0
         if args.command == "whoami":
             if args.refresh and args.name:
                 resolved_name = args.name
@@ -2102,6 +2246,8 @@ def main() -> int:
             print(f"account: {resolved_name}")
             print(f"account_name: {identity.get('account_name') or '-'}")
             print(f"source: {identity.get('source') or '-'}")
+            if identity.get("auth_type"):
+                print(f"auth_type: {identity['auth_type']}")
             if identity.get("display_name"):
                 print(f"display_name: {identity['display_name']}")
             if identity.get("email"):

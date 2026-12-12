@@ -480,3 +480,92 @@ class ManagerRegressionTests(unittest.TestCase):
         self.assertEqual(live_data_after["trustedWorkspaces"], ["/tmp"])
         self.assertNotIn("env", live_data_after)
         self.assertNotIn("GEMINI_API_KEY", live_data_after)
+
+    def test_view_and_update_gemini_api_key_alongside_oauth_same_google_account(self) -> None:
+        from agy_cli_manager import cli as agy_cli
+
+        live = self.base / "live-home" / ".gemini"
+        live_settings = live / "antigravity-cli" / "settings.json"
+        live_settings.parent.mkdir(parents=True)
+        live_settings.write_text(
+            json.dumps({"model": "Gemini 4", "trustedWorkspaces": ["/tmp"]}),
+            encoding="utf-8",
+        )
+        m.set_live_dir(self.paths, live)
+
+        # Add OAuth account for user@example.com
+        oauth_src = self.base / "oauth-src"
+        self.token(oauth_src).parent.mkdir(parents=True)
+        self.token(oauth_src).write_text(json_token("oauth-1"), encoding="utf-8")
+        m.add_account(self.paths, "user@example.com", oauth_src)
+
+        # Attempting to set an API key directly on the OAuth account must be rejected
+        with self.assertRaises(ValueError):
+            m.set_account_api_key(self.paths, "user@example.com", "AIza-first-key-1111")
+
+        # Create a separate API key account for the same Google account
+        created = m.set_account_api_key(
+            self.paths,
+            "user@example.com-api-key",
+            "AIza-first-key-1111",
+        )
+        self.assertTrue(created["created"])
+        self.assertEqual(created["auth_mode"], "api_key")
+        self.assertEqual(created["masked_api_key"], "AIza...1111")
+
+        # Both OAuth and API key accounts appear in list_account_api_keys and get_status_snapshot
+        listed = m.list_account_api_keys(self.paths)
+        self.assertEqual(listed["accounts"]["user@example.com"]["auth_mode"], "oauth")
+        self.assertFalse(listed["accounts"]["user@example.com"]["has_api_key"])
+        self.assertEqual(listed["accounts"]["user@example.com-api-key"]["auth_mode"], "api_key")
+        self.assertEqual(listed["accounts"]["user@example.com-api-key"]["masked_api_key"], "AIza...1111")
+        self.assertNotIn("api_key", listed["accounts"]["user@example.com-api-key"])
+
+        # Switch to the API key account and update its key while active
+        m.switch_account(self.paths, "user@example.com-api-key")
+        updated = m.set_account_api_key(
+            self.paths,
+            "user@example.com-api-key",
+            "AIza-rotated-key-9999",
+        )
+        self.assertTrue(updated["updated"])
+        self.assertTrue(updated["activated"])
+        self.assertEqual(updated["masked_api_key"], "AIza...9999")
+
+        # Active live_dir settings.json immediately reflects the updated key
+        live_data = json.loads(live_settings.read_text(encoding="utf-8"))
+        self.assertEqual(live_data["env"]["GEMINI_API_KEY"], "AIza-rotated-key-9999")
+        self.assertEqual(live_data["model"], "Gemini 4")
+
+        # View full key via get_account_api_key
+        resolved_name, info = m.get_account_api_key(self.paths, "user@example.com-api-key")
+        self.assertEqual(resolved_name, "user@example.com-api-key")
+        self.assertEqual(info["api_key"], "AIza-rotated-key-9999")
+        self.assertEqual(info["identity"]["account_name"], "api-key:...9999")
+
+        # CLI commands work end-to-end
+        import contextlib
+        import io
+        import sys
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-cli-manager", "--root", str(self.paths.root), "api-key-show", "user@example.com-api-key", "--json"]):
+            with contextlib.redirect_stdout(buf):
+                rc = agy_cli.main()
+        self.assertEqual(rc, 0)
+        shown = json.loads(buf.getvalue())
+        self.assertEqual(shown["api_key"], "AIza-rotated-key-9999")
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["agy-cli-manager", "--root", str(self.paths.root), "api-key-set", "user@example.com-api-key", "AIza-cli-key-4321", "--json"]):
+            with contextlib.redirect_stdout(buf):
+                rc = agy_cli.main()
+        self.assertEqual(rc, 0)
+        _, after_cli = m.get_account_api_key(self.paths, "user@example.com-api-key")
+        self.assertEqual(after_cli["api_key"], "AIza-cli-key-4321")
+
+        # OAuth account remains intact and switchable
+        m.switch_account(self.paths, "user@example.com")
+        self.assertTrue((live / "antigravity-cli" / "antigravity-oauth-token").is_file())
+        live_oauth = json.loads(live_settings.read_text(encoding="utf-8"))
+        self.assertNotIn("env", live_oauth)
